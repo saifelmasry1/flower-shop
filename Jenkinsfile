@@ -2,30 +2,53 @@ pipeline {
     agent any
 
     environment {
-        AWS_REGION    = "us-east-1"
-        ACCOUNT_ID    = "163511166008"
-        ECR_FRONTEND  = "${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/flower-shop-frontend"
-        ECR_BACKEND   = "${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/flower-shop-backend"
-        CLUSTER_NAME  = "flower-shop-cluster"
-        K8S_NAMESPACE = "flower-shop"
+        AWS_REGION         = "us-east-1"
+        CLUSTER_NAME       = "flower-shop-cluster"
+        K8S_NAMESPACE      = "flower-shop"
+
+        // ECR repo names (Terraform creates them in ecr.tf)
+        ECR_FRONTEND_REPO  = "flower-shop-frontend"
+        ECR_BACKEND_REPO   = "flower-shop-backend"
     }
 
     stages {
         stage('Checkout Code') {
             steps {
-                git branch: 'main',
-                    url: 'https://github.com/saifelmasry1/flower-shop.git'
+                git branch: 'main', url: 'https://github.com/saifelmasry1/flower-shop.git'
+            }
+        }
+
+        stage('Init Vars') {
+            steps {
+                script {
+                    env.ACCOUNT_ID = sh(
+                        script: 'aws sts get-caller-identity --query Account --output text',
+                        returnStdout: true
+                    ).trim()
+
+                    env.IMAGE_TAG = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+
+                    env.ECR_FRONTEND = "${env.ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.ECR_FRONTEND_REPO}"
+                    env.ECR_BACKEND  = "${env.ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.ECR_BACKEND_REPO}"
+
+                    echo "ACCOUNT_ID=${env.ACCOUNT_ID}"
+                    echo "IMAGE_TAG=${env.IMAGE_TAG}"
+                }
             }
         }
 
         stage('Build Docker Images') {
             steps {
                 sh '''
-                  echo Building Frontend...
-                  docker build -t flower-shop-frontend:latest ./client
+                  set -e
+                  echo "Building Frontend..."
+                  docker build -t flower-shop-frontend:${IMAGE_TAG} ./client
 
-                  echo Building Backend...
-                  docker build -t flower-shop-backend:latest ./server
+                  echo "Building Backend..."
+                  docker build -t flower-shop-backend:${IMAGE_TAG} ./server
                 '''
             }
         }
@@ -33,6 +56,7 @@ pipeline {
         stage('AWS ECR Login') {
             steps {
                 sh '''
+                  set -e
                   aws ecr get-login-password --region $AWS_REGION \
                     | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
                 '''
@@ -42,9 +66,17 @@ pipeline {
         stage('Tag & Push Images') {
             steps {
                 sh '''
-                  docker tag flower-shop-frontend:latest $ECR_FRONTEND:latest
-                  docker tag flower-shop-backend:latest  $ECR_BACKEND:latest
+                  set -e
+                  # Tag commit tag
+                  docker tag flower-shop-frontend:${IMAGE_TAG} $ECR_FRONTEND:${IMAGE_TAG}
+                  docker tag flower-shop-backend:${IMAGE_TAG}  $ECR_BACKEND:${IMAGE_TAG}
 
+                  # Also keep latest (useful for simple manifests)
+                  docker tag flower-shop-frontend:${IMAGE_TAG} $ECR_FRONTEND:latest
+                  docker tag flower-shop-backend:${IMAGE_TAG}  $ECR_BACKEND:latest
+
+                  docker push $ECR_FRONTEND:${IMAGE_TAG}
+                  docker push $ECR_BACKEND:${IMAGE_TAG}
                   docker push $ECR_FRONTEND:latest
                   docker push $ECR_BACKEND:latest
                 '''
@@ -54,14 +86,28 @@ pipeline {
         stage('Deploy to EKS') {
             steps {
                 sh '''
-                  aws eks update-kubeconfig \
-                    --name $CLUSTER_NAME \
-                    --region $AWS_REGION
+                  set -e
+                  aws eks update-kubeconfig --name $CLUSTER_NAME --region $AWS_REGION
 
-                  kubectl apply -f k8s/flower-shop-app-node.yaml -n $K8S_NAMESPACE
+                  # Create/update base manifests (namespace, services, deployments)
+                  kubectl apply -f k8s/flower-shop-app-node.yaml
 
-                  kubectl rollout restart deployment flower-shop-frontend -n $K8S_NAMESPACE
-                  kubectl rollout restart deployment backend -n $K8S_NAMESPACE
+                  # Pin the deployments to the new image tag (avoid relying on :latest)
+                  kubectl -n $K8S_NAMESPACE set image deployment/backend backend=$ECR_BACKEND:${IMAGE_TAG}
+                  kubectl -n $K8S_NAMESPACE set image deployment/flower-shop-frontend frontend=$ECR_FRONTEND:${IMAGE_TAG}
+
+                  kubectl -n $K8S_NAMESPACE rollout status deployment/backend --timeout=180s
+                  kubectl -n $K8S_NAMESPACE rollout status deployment/flower-shop-frontend --timeout=180s
+                '''
+            }
+        }
+
+        stage('Bootstrap Monitoring') {
+            steps {
+                sh '''
+                  set -e
+                  aws eks update-kubeconfig --name $CLUSTER_NAME --region $AWS_REGION
+                  bash k8s/setup-monitoring.sh
                 '''
             }
         }
