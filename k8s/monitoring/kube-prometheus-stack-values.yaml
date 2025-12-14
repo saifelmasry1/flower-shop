@@ -1,0 +1,41 @@
+# kube-prometheus-stack values tuned for EKS Fargate
+# Notes:
+# - Node exporter (DaemonSet) won't work on Fargate -> disabled
+# - Grafana/Prometheus storage is left ephemeral (no PVC) to keep it simple on Fargate
+
+prometheus-node-exporter:
+  enabled: false
+
+kubelet:
+  enabled: false
+
+alertmanager:
+  enabled: false
+
+grafana:
+  enabled: true
+  # Don't hardcode passwords; chart will create a Secret.
+  persistence:
+    enabled: false
+  service:
+    type: ClusterIP
+
+prometheus:
+  enabled: true
+  prometheusSpec:
+    retention: 12h
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+
+    # Make Prometheus pick up ServiceMonitors without requiring Helm labels
+    serviceMonitorSelector: {}
+    serviceMonitorNamespaceSelector: {}
+    serviceMonitorSelectorNilUsesHelmValues: false
+
+    podMonitorSelector: {}
+    podMonitorNamespaceSelector: {}
+    podMonitorSelectorNilUsesHelmValues: false
